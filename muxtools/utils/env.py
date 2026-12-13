@@ -62,6 +62,8 @@ def is_debug() -> bool:
 def communicate_stdout(command: str | list[str], shell: bool = False, **kwargs) -> tuple[int, str]:
     if os.name != "nt" and isinstance(command, str):
         shell = True
+    kwargs.setdefault("stdin", subprocess.DEVNULL)
+    kwargs.setdefault("errors", "ignore")
     p = subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, text=True, shell=shell, encoding="utf-8", **kwargs
     )

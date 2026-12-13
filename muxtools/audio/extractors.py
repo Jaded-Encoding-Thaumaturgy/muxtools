@@ -10,9 +10,11 @@ import os
 import re
 
 from .audioutils import sanitize_trims, ensure_valid_in, duration_from_file
+from ._ffmpeg import concat_streams, escape_concat_name, format_output_args, prepend_copy_streams
 from ._sox import trim_file, concat_files
 from .tools import Extractor, Trimmer, AudioFile, HasExtractor, HasTrimmer
 from ..utils.files import ensure_path_exists, make_output, clean_temp_files
+from ..utils.formats import AudioFormat
 from ..utils.log import error, warn, debug, info, danger
 from ..utils.download import get_executable
 from ..utils.parsing import parse_audioinfo
@@ -26,11 +28,6 @@ __all__ = ["Eac3to", "Sox", "FFMpeg", "MkvExtract"]
 
 
 EAC3TO_DELAY_REGEX = r"remaining delay of (?P<delay>(?:-|\+)?\d+)ms could not"
-
-
-def _escape_name(s: str) -> str:
-    """Makes filepaths suitable for ffmpeg concat files"""
-    return s.replace("\\", "\\\\").replace("'", "\\'").replace(" ", "\\ ")
 
 
 @dataclass
@@ -242,9 +239,11 @@ class FFMpeg(HasExtractor, HasTrimmer):
     class Trimmer(Trimmer):
         """
         Trims audio files using FFMPEG.
+        Supports prepending silence using a negative start value on the first trim (just like SoX).
         If you're working with lossless files it is strongly recommended to use SoX instead.
 
-        :param trim:                Can be a single trim or a sequence of trims.
+        :param trim:                Can be a single trim or a sequence of trims.\n
+                                    A negative start value on the first trim prepends silence of that duration.
         :param preserve_delay:      Will preserve existing container delay
         :param trim_use_ms:         Will use milliseconds instead of frame numbers
         :param timesource:          The source of timestamps/timecodes. For details check the docstring on the type.
@@ -253,6 +252,8 @@ class FFMpeg(HasExtractor, HasTrimmer):
         :param num_frames:          Total number of frames used for calculations
         :param output:              Custom output. Can be a dir or a file.
                                     Do not specify an extension unless you know what you're doing.
+        :param find_silent_frame:   When prepending silence without reencoding, scan for a silent packet in the stream if the first packet is not silent.\n
+                                    Disable for a faster pass that always repeats packet 0. (Mirroring what eac3to does)
         """
 
         trim: Trim | list[Trim] | None = None
@@ -262,6 +263,7 @@ class FFMpeg(HasExtractor, HasTrimmer):
         timescale: TimeScaleT = TimeScale.MKV
         num_frames: int = 0
         output: PathLike | None = None
+        find_silent_frame: bool = True
 
         def _calc_delay(self, delay: int = 0, num_samples: int = 0, sample_rate: int = 48000) -> int:
             """
@@ -272,6 +274,13 @@ class FFMpeg(HasExtractor, HasTrimmer):
             frame = num_samples * 1000 / sample_rate
             leftover = (round(delay / frame) * frame) - delay
             return ceil(leftover) if leftover > 0 else floor(leftover)
+
+        def _trim_to_seconds(self, value: int) -> Fraction:
+            if value < 0:
+                raise error(f"Expected a non-negative trim value, got {value}.", self)
+            if self.trim_use_ms:
+                return Fraction(value, 1000)
+            return self.resolved_ts.frame_to_time(value, TimeType.EXACT)
 
         def _targs(self, trim: Trim) -> str:
             """
@@ -296,11 +305,125 @@ class FFMpeg(HasExtractor, HasTrimmer):
                     arg += f" -to {format_timedelta(timedelta(milliseconds=millis))}"
             return arg
 
+        def _trim_with_prepend_lossless(
+            self,
+            ffmpeg: str,
+            fileIn: AudioFile,
+            trims: list[Trim],
+            pad_seconds: Fraction,
+            sample_rate: int,
+            out: Path,
+            quiet: bool,
+        ) -> AudioFile:
+            temp_dir = get_temp_workdir()
+            pad_samples = round(pad_seconds * sample_rate)
+            codec_args = ["-c:a", "flac", "-compression_level", "0"]
+
+            parts: list[Path] = []
+            for i, (start, end) in enumerate(trims):
+                filters: list[str] = []
+                start_sample = 0 if i == 0 or start is None else round(self._trim_to_seconds(start) * sample_rate)
+                if end is not None:
+                    filters.append(f"atrim=start_sample={start_sample}:end_sample={round(self._trim_to_seconds(end) * sample_rate)}")
+                elif start_sample > 0:
+                    filters.append(f"atrim=start_sample={start_sample}")
+                if filters:
+                    filters.append("asetpts=PTS-STARTPTS")
+                if i == 0 and pad_samples > 0:
+                    filters.append(f"adelay={pad_samples}S:all=1")
+
+                part_out = out if len(trims) == 1 else temp_dir / f"{fileIn.file.stem}_part{i}.flac"
+                part_args = [
+                    ffmpeg,
+                    "-y",
+                    "-hide_banner",
+                    "-i",
+                    str(fileIn.file.resolve()),
+                    "-map",
+                    "0:a:0",
+                    "-map_chapters",
+                    "-1",
+                    *(["-filter:a", ",".join(filters)] if filters else []),
+                    *codec_args,
+                    str(part_out.resolve()),
+                ]
+                if run_commandline(part_args, quiet):
+                    raise error("Failed to trim audio using FFMPEG!", self)
+                parts.append(part_out)
+
+            if len(parts) > 1:
+                info("Concatenating the tracks...", self)
+                concat_streams(ffmpeg, parts, out, codec_args, quiet, self)
+
+            debug("Done", self)
+            return AudioFile(out, fileIn.container_delay if self.preserve_delay else 0, fileIn.source)
+
+        def _trim_with_prepend_copy(
+            self,
+            ffmpeg: str,
+            fileIn: AudioFile,
+            trims: list[Trim],
+            pad_seconds: Fraction,
+            sample_rate: int,
+            form: AudioFormat,
+            out: Path,
+            quiet: bool,
+        ) -> AudioFile:
+            temp_dir = get_temp_workdir()
+            out_fmt_args = format_output_args(form, raw_elementary=True)
+
+            parts: list[Path] = []
+            for i, tr in enumerate(trims):
+                part_out = temp_dir / f"{fileIn.file.stem}_part{i}.{form.extension}"
+                pre_in: list[str] = []
+                post_in: list[str] = []
+                if i > 0 and tr[0] and form in (AudioFormat.OPUS, AudioFormat.VORBIS, AudioFormat.TRUEHD, AudioFormat.TRUEHD_ATMOS):
+                    start_sec = self._trim_to_seconds(tr[0])
+                    post_in = ["-ss", f"{float(start_sec):.6f}"]
+                    if tr[1] is not None:
+                        dur_sec = self._trim_to_seconds(tr[1]) - start_sec
+                        if dur_sec <= 0:
+                            raise error(f"The trim {tr} has a non-positive duration.", self)
+                        post_in.extend(["-t", f"{float(dur_sec):.6f}"])
+                    post_in.extend(["-avoid_negative_ts", "make_zero"])
+                else:
+                    pre_in = splitcommand(self._targs((0, tr[1]) if i == 0 else tr))
+
+                part_args = [
+                    ffmpeg,
+                    "-y",
+                    "-hide_banner",
+                    *pre_in,
+                    "-i",
+                    str(fileIn.file.resolve()),
+                    *post_in,
+                    "-map",
+                    "0:a:0",
+                    "-map_chapters",
+                    "-1",
+                    "-c:a",
+                    "copy",
+                    *out_fmt_args,
+                    str(part_out.resolve()),
+                ]
+                if run_commandline(part_args, quiet):
+                    raise error("Failed to trim audio using FFMPEG!", self)
+                parts.append(part_out)
+
+            remaining_delay = prepend_copy_streams(
+                ffmpeg, fileIn.file, parts, pad_seconds, sample_rate, form, out, self.find_silent_frame, quiet, self
+            )
+            cont_delay = remaining_delay + (fileIn.container_delay if self.preserve_delay else 0)
+            debug("Done", self)
+            return AudioFile(out, cont_delay, fileIn.source)
+
         def trim_audio(self, fileIn: AudioFile | PathLike, quiet: bool = True) -> AudioFile:
             if not isinstance(fileIn, AudioFile):
                 fileIn = AudioFile.from_file(fileIn, self)
             self.resolved_ts = resolve_timesource_and_scale(self.timesource, self.timescale, caller=self)
-            self.trim = sanitize_trims(self.trim, self.num_frames, not self.trim_use_ms, caller=self)
+            trims = sanitize_trims(self.trim, self.num_frames, not self.trim_use_ms, allow_negative_start=True, caller=self)
+            if not trims:
+                raise error("No valid trims were provided!", self)
 
             parsed = ParsedFile.from_file(fileIn.file, self)
             track = parsed.find_tracks(relative_id=0, type=TrackType.AUDIO, caller=self, error_if_empty=True)[0]
@@ -308,82 +431,96 @@ class FFMpeg(HasExtractor, HasTrimmer):
             if not form:
                 raise error(f"Unrecognized format: {track.codec_name}", self)
 
+            ffmpeg = get_executable("ffmpeg")
             lossy = form.is_lossy
-            args = [get_executable("ffmpeg"), "-hide_banner", "-i", str(fileIn.file.resolve()), "-map", "0:a:0"]
-            if form.should_not_transcode():
-                args.extend(["-c:a", "copy"])
-                extension = form.extension
-            else:
-                args.extend(["-c:a", "flac", "-compression_level", "0"])
-                extension = "flac"
-
+            stream_copy = form.should_not_transcode()
+            sample_rate = track.raw_ffprobe.sample_rate or 48000
+            extension = form.extension if stream_copy else "flac"
             out = make_output(fileIn.file, extension, "trimmed", self.output)
-            ainfo = parse_audioinfo(fileIn.file, is_thd=True, caller=self)
 
-            if len(self.trim) == 1:
-                info(f"Trimming '{fileIn.file.stem}' with ffmpeg...", self)
-                tr = self.trim[0]
-                if lossy:
-                    args[2:1] = splitcommand(self._targs(tr))
+            try:
+                if len(trims) == 1:
+                    info(f"Trimming '{fileIn.file.stem}' with ffmpeg...", self)
                 else:
-                    args.extend(splitcommand(self._targs(tr)))
-                args.append(str(out.resolve()))
-                if not run_commandline(args, quiet):
-                    if tr[0] and lossy:
-                        ms = tr[0] if self.trim_use_ms else self.resolved_ts.frame_to_time(tr[0], TimeType.EXACT, 3)
-                        cont_delay = self._calc_delay(ms, ainfo.num_samples(), track.raw_ffprobe.sample_rate or 48000)
-                        debug(f"Additional delay of {cont_delay} ms will be applied to fix remaining sync", self)
-                        if self.preserve_delay:
-                            cont_delay += fileIn.container_delay
-                    else:
-                        cont_delay = fileIn.container_delay if self.preserve_delay else 0
+                    info(f"Generating trimmed tracks for '{fileIn.file.stem}'...", self)
 
-                    debug("Done", self)
-                    return AudioFile(out, cont_delay, fileIn.source)
+                first_start = trims[0][0]
+                if first_start is not None and first_start < 0:
+                    pad_seconds = self._trim_to_seconds(-first_start)
+                    if stream_copy:
+                        return self._trim_with_prepend_copy(ffmpeg, fileIn, trims, pad_seconds, sample_rate, form, out, quiet)
+                    return self._trim_with_prepend_lossless(ffmpeg, fileIn, trims, pad_seconds, sample_rate, out, quiet)
+
+                args = [ffmpeg, "-hide_banner", "-i", str(fileIn.file.resolve()), "-map", "0:a:0"]
+                if stream_copy:
+                    args.extend(["-c:a", "copy", *format_output_args(form)])
                 else:
-                    raise error("Failed to trim audio using FFMPEG!", self)
-            else:
-                info(f"Generating trimmed tracks for '{fileIn.file.stem}'...", self)
-                concat: list = []
-                cont_delay = fileIn.container_delay if self.preserve_delay else 0
-                first = True
-                for i, tr in enumerate(self.trim):
-                    nArgs = args.copy()
+                    args.extend(["-c:a", "flac", "-compression_level", "0"])
+
+                ainfo = parse_audioinfo(fileIn.file, is_thd=True, caller=self)
+
+                if len(trims) == 1:
+                    tr = trims[0]
                     if lossy:
-                        nArgs[2:1] = splitcommand(self._targs(tr))
-                        if first:
-                            if tr[0]:
-                                ms = tr[0] if self.trim_use_ms else self.resolved_ts.frame_to_time(tr[0], TimeType.EXACT, 3)
-                                cont_delay = self._calc_delay(ms, ainfo.num_samples(), track.raw_ffprobe.sample_rate or 48000)
-                                debug(f"Additional delay of {cont_delay} ms will be applied to fix remaining sync", self)
-                            first = False
+                        args[2:1] = splitcommand(self._targs(tr))
                     else:
-                        nArgs.extend(splitcommand(self._targs(tr)))
-                        if first:
+                        args.extend(splitcommand(self._targs(tr)))
+                    args.append(str(out.resolve()))
+                    if not run_commandline(args, quiet):
+                        if tr[0] and lossy:
+                            ms = tr[0] if self.trim_use_ms else self.resolved_ts.frame_to_time(tr[0], TimeType.EXACT, 3)
+                            cont_delay = self._calc_delay(ms, ainfo.num_samples(), sample_rate)
+                            debug(f"Additional delay of {cont_delay} ms will be applied to fix remaining sync", self)
+                            if self.preserve_delay:
+                                cont_delay += fileIn.container_delay
+                        else:
                             cont_delay = fileIn.container_delay if self.preserve_delay else 0
-                            first = False
-                    nout = os.path.join(get_temp_workdir(), f"{fileIn.file.stem}_part{i}.{extension}")
-                    nArgs.append(nout)
-                    if not run_commandline(nArgs, quiet):
-                        concat.append(nout)
+
+                        debug("Done", self)
+                        return AudioFile(out, cont_delay, fileIn.source)
                     else:
                         raise error("Failed to trim audio using FFMPEG!", self)
-                info("Concatenating the tracks...", self)
-                concat_f = os.path.join(get_temp_workdir(), "concat.txt")
-                with open(concat_f, "w") as f:
-                    f.writelines([f"file {_escape_name(c)}\n" for c in concat])
-
-                args[3] = concat_f
-                args[2:1] = ["-f", "concat", "-safe", "0"]
-                args.append(str(out.resolve()))
-
-                if not run_commandline(args, quiet):
-                    debug("Done", self)
-                    clean_temp_files()
-                    return AudioFile(out, cont_delay, fileIn.source)
                 else:
-                    clean_temp_files()
-                    raise error("Failed to trim audio using FFMPEG!", self)
+                    concat: list[str] = []
+                    cont_delay = fileIn.container_delay if self.preserve_delay else 0
+                    first = True
+                    for i, tr in enumerate(trims):
+                        nArgs = args.copy()
+                        if lossy:
+                            nArgs[2:1] = splitcommand(self._targs(tr))
+                            if first:
+                                if tr[0]:
+                                    ms = tr[0] if self.trim_use_ms else self.resolved_ts.frame_to_time(tr[0], TimeType.EXACT, 3)
+                                    cont_delay = self._calc_delay(ms, ainfo.num_samples(), sample_rate)
+                                    debug(f"Additional delay of {cont_delay} ms will be applied to fix remaining sync", self)
+                                    if self.preserve_delay:
+                                        cont_delay += fileIn.container_delay
+                                first = False
+                        else:
+                            nArgs.extend(splitcommand(self._targs(tr)))
+                            first = False
+                        nout = os.path.join(get_temp_workdir(), f"{fileIn.file.stem}_part{i}.{extension}")
+                        nArgs.append(nout)
+                        if not run_commandline(nArgs, quiet):
+                            concat.append(nout)
+                        else:
+                            raise error("Failed to trim audio using FFMPEG!", self)
+                    info("Concatenating the tracks...", self)
+                    concat_f = os.path.join(get_temp_workdir(), "concat.txt")
+                    with open(concat_f, "w", encoding="utf-8") as f:
+                        f.writelines([f"file {escape_concat_name(c)}\n" for c in concat])
+
+                    args[3] = concat_f
+                    args[2:1] = ["-f", "concat", "-safe", "0"]
+                    args.append(str(out.resolve()))
+
+                    if not run_commandline(args, quiet):
+                        debug("Done", self)
+                        return AudioFile(out, cont_delay, fileIn.source)
+                    else:
+                        raise error("Failed to trim audio using FFMPEG!", self)
+            finally:
+                clean_temp_files()
 
     @dataclass
     class Concat:
@@ -413,7 +550,7 @@ class FFMpeg(HasExtractor, HasTrimmer):
 
             concat_file = get_temp_workdir() / "concat.txt"
             with open(concat_file, "w", encoding="utf-8") as fout:
-                fout.writelines([f"file {_escape_name(str(af.file.resolve()))}\n" for af in audio_files])
+                fout.writelines([f"file {escape_concat_name(str(af.file.resolve()))}\n" for af in audio_files])
 
             first_format = audio_files[0].get_trackinfo().get_audio_format()
             if not first_format:

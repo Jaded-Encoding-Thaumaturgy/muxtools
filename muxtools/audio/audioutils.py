@@ -179,24 +179,30 @@ def sanitize_trims(
         if trim[-1] == 0:
             raise error("Slices cannot end with 0, if attempting to use an empty slice, use `None`", caller)
 
-        if trim[0] and trim[0] < 0 and not allow_negative_start and index == 0:
+        start, end = trim
+        if start and start < 0 and not allow_negative_start and index == 0:
             raise error("The first part of a trim cannot be negative.", caller)
 
-        has_negative = (trim[1] is not None and trim[1] < 0) or (trim[0] is not None and trim[0] < 0)
-        if not uses_frames and has_negative and index != 0:
-            raise error("If you use milliseconds to trim you cannot use negative values.")
+        is_prepend_start = allow_negative_start and index == 0 and start is not None and start < 0
+        needs_total_frames = (end is not None and end < 0) or (start is not None and start < 0 and not is_prepend_start)
 
-        if not total_frames and has_negative:
-            raise error("If you want to use negative trims you gotta pass a total frame number.")
+        if needs_total_frames:
+            if not uses_frames:
+                raise error("If you use milliseconds to trim you cannot use negative values.", caller)
+            if not total_frames:
+                raise error("If you want to use negative trims you gotta pass a total frame number.", caller)
 
-        if trim[1] is not None and trim[1] < 0:
-            trim = (trim[0], total_frames + trim[1])
-            trims[index] = trim
+        if end is not None and end < 0:
+            end = total_frames + end
+            if end <= 0:
+                raise error(f"The trim {trim} resolves to a non-positive end frame ({end}).", caller)
+            trims[index] = (start, end)
 
-        if trim[0] is not None and trim[0] < 0:
-            if allow_negative_start and index == 0:
-                continue
-            trims[index] = (total_frames + trim[0], trim[1])
+        if start is not None and start < 0 and not is_prepend_start:
+            start = total_frames + start
+            if start < 0:
+                raise error(f"The trim {trim} resolves to a negative start frame ({start}).", caller)
+            trims[index] = (start, end)
 
     return trims
 
