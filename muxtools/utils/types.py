@@ -1,3 +1,4 @@
+from collections import Counter
 import json
 from enum import IntEnum
 from pathlib import Path
@@ -234,8 +235,9 @@ class AudioInfo:
     def num_samples(self) -> int:
         if not self.frames:
             return 0
-        for frame in self.frames:
-            if frame.num_samples:
-                return frame.num_samples
-
-        return 0
+        # Skip frame 0 when multiple frames exist so initial codec priming/pre_skip truncation does not skew the frame size.
+        candidates = self.frames[1:] if len(self.frames) > 1 else self.frames
+        counts = Counter(frame.num_samples for frame in candidates if frame.num_samples)
+        if counts:
+            return counts.most_common(1)[0][0]
+        return self.frames[0].num_samples or 0

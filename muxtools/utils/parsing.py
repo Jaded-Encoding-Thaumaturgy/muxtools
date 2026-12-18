@@ -1,6 +1,5 @@
 import re
 import os
-import subprocess
 from datetime import timedelta
 from pathlib import Path
 from fractions import Fraction
@@ -12,6 +11,7 @@ from .types import Chapter, PathLike, AudioInfo, AudioStats, AudioFrame, TimeSca
 from .files import ensure_path_exists
 from .log import error, warn, debug, info
 from .download import get_executable
+from .env import communicate_stdout
 from .convert import (
     timedelta_from_formatted,
     resolve_timesource_and_scale,
@@ -24,7 +24,9 @@ __all__: list[str] = ["parse_ogm", "parse_xml", "parse_chapters_bdmv", "parse_m2
 
 OGM_REGEX = r"(^CHAPTER(?P<num>\d+)=(?P<time>.*)\nCHAPTER\d+NAME=(?P<name>.*))"
 XML_REGEX = r"(\<ChapterAtom\>.*?\<ChapterTimeStart\>(?P<time>[^\<]*).*?\<ChapterString\>(?P<name>[^\<]*)\<\/ChapterString\>.*?\<\/ChapterAtom\>)"
-AUDIOFRAME_REGEX = r"\[Parsed_ashowinfo.*\] n:(?P<n>\d+).*pts:(?P<pts>\d+).*pts_time:(?P<pts_time>\d+\.?\d+).+nb_samples:(?P<samples>\d+)"
+AUDIOFRAME_REGEX = (
+    r"\[Parsed_ashowinfo.*\] n:(?P<n>\d+).*pts:(?P<pts>-?\d+).*pts_time:(?P<pts_time>-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?).+nb_samples:(?P<samples>\d+)"
+)
 AUDIOSTATS_REGEX = r"\[Parsed_astats.*\] (?:(?:(?P<key>.+): (?P<val>.+))|(?P<other>Overall))"
 
 
@@ -84,7 +86,6 @@ def parse_audioinfo(
     s_compiled = re.compile(AUDIOSTATS_REGEX, re.IGNORECASE)
     file = ensure_path_exists(file, parse_audioinfo)
     ffmpeg = get_executable("ffmpeg")
-    out_var = "NUL" if os.name == "nt" else "/dev/null"
     args = [
         ffmpeg,
         "-y",
@@ -106,8 +107,8 @@ def parse_audioinfo(
             "-filter:a",
             "astats=metadata=1,ashowinfo",
             "-f",
-            "wav",
-            out_var,
+            "null",
+            "-",
         ]
     )
     if not quiet:
@@ -116,11 +117,10 @@ def parse_audioinfo(
             debug(f"Parsing frames and stats for '{file.stem}'", caller)
         else:
             debug("Parsing frames and stats...", caller)
-    out = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="ignore")
+    _, output = communicate_stdout(args)
     frames = []
     stats = AudioStats()
     is_overall = False
-    output = (out.stderr or "") + (out.stdout or "")
     for line in output.splitlines():
         if not line.strip().startswith("["):
             continue

@@ -9,6 +9,7 @@ from muxtools import (
     FLAC,
     Opus,
     ParsedFile,
+    Resample,
     Setup,
     Sox,
     TrackType,
@@ -19,9 +20,11 @@ from muxtools import (
     get_workdir,
 )
 from muxtools.audio._ffmpeg import calc_cut_seek, calc_prepend_frames, format_output_args
-from muxtools.audio.audioutils import sanitize_trims
-from muxtools.utils.env import communicate_stdout, run_commandline
+from muxtools.audio.audioutils import ensure_valid_in, get_pcm, sanitize_trims
+from muxtools.utils.env import communicate_stdout, get_temp_workdir, run_commandline
 from muxtools.utils.log import LoggingException
+from muxtools.utils.parsing import parse_audioinfo
+from muxtools.utils.types import ValidInputType
 from time import sleep
 from shutil import rmtree
 import pytest
@@ -37,6 +40,7 @@ sample_file_thd_atmos = test_dir / "test-data" / "sample-files" / "H264-THD-Atmo
 sample_file_dtsx = test_dir / "test-data" / "sample-files" / "H264-DTS-X-sample.mkv"
 sample_file_dts_mkv = test_dir / "test-data" / "sample-files" / "H264-DTS-sample.mkv"
 sample_file_opus_mkv = test_dir / "test-data" / "sample-files" / "H265-Opus-AAC-sample.mkv"
+sample_file_xhe_aac = test_dir / "test-data" / "sample-files" / "H264-xHE-AAC-sample.mkv"
 
 
 def _run_ffmpeg(*args: str) -> None:
@@ -675,3 +679,97 @@ def test_ffmpeg_positive_trim_lossless_matches_sox(sample_file: Path, trim) -> N
     ff_out = FFMpeg.Trimmer(trim=trim).trim_audio(sample_file)
     assert get_md5_for_stream(ff_out.file) == get_md5_for_stream(sox_out.file)
     assert ff_out.container_delay == 0
+
+
+def test_parse_audioinfo_preskip_and_shifted_opus(tmp_path: Path) -> None:
+    # Shifted MKV Opus has non-zero pts_time on frame 0 (648 pre_skip-truncated samples) and 960 steady-state samples.
+    shifted_opus = tmp_path / "shifted_opus.mkv"
+    _run_ffmpeg("-itsoffset", "0.05", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=0.5", "-c:a", "libopus", str(shifted_opus))
+    info = parse_audioinfo(shifted_opus, is_thd=True, quiet=True)
+    assert info.frames and info.frames[0].n == 0
+    assert info.num_samples() == 960
+
+
+def test_ffmpeg_variable_seek_shifted_first_pts(tmp_path: Path) -> None:
+    # MKV with video at 0s and TrueHD Atmos shifted by +200ms -> format.start_time=0, audio first_pts=+0.200s.
+    shifted_thd = tmp_path / "shifted_thd.mkv"
+    _run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=64x64:d=2.0:r=24",
+        "-itsoffset",
+        "0.200",
+        "-i",
+        str(sample_file_thd_atmos),
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:1",
+        "-c:v",
+        "mpeg2video",
+        "-c:a",
+        "copy",
+        "-shortest",
+        str(shifted_thd),
+    )
+    out = FFMpeg.Trimmer(trim=(405, None), trim_use_ms=True).trim_audio(shifted_thd)
+    assert out.container_delay == 8
+
+
+def test_ffmpeg_extractor_bitdepth_preserves_temp_and_concat(tmp_path: Path) -> None:
+    # _analyse_bitdepth must not wipe other files in .temp/ during multi-file extraction.
+    sentinel = get_temp_workdir() / "keep_me.tmp"
+    sentinel.write_text("ok", encoding="utf-8")
+    extracted = FFMpeg.Extractor().extract_audio(sample_file_thd_fake24, is_temp=True)
+    assert extracted.file.exists()
+    assert sentinel.exists()
+
+    # FFMpeg.Concat must handle format mismatch (via concat filter) and reject empty inputs cleanly.
+    mixed = FFMpeg.Concat([sample_file_flac, sample_file_wav]).concat_audio()
+    assert mixed.file.exists()
+    assert get_total_samples(mixed.file) == get_total_samples(sample_file_flac) + get_total_samples(sample_file_wav)
+
+    with pytest.raises(LoggingException):
+        FFMpeg.Concat([]).concat_audio()
+
+
+def test_preprocessors_and_ensure_valid_in(tmp_path: Path) -> None:
+    # Resample(depth=None) must still emit resampling args (not []).
+    assert "-ar" in Resample(depth=None, sample_rate=44100).get_args()
+    # CustomPreprocessor string args must split into tokens, not single characters.
+    assert CustomPreprocessor(args="-ac 2").get_args() == ["-ac", "2"]
+
+    # ensure_valid_in passes existing .flac through when valid_type == ValidInputType.FLAC and no preprocessing runs.
+    flac_af = AudioFile.from_file(sample_file_flac, None)
+    assert ensure_valid_in(flac_af, supports_pipe=True, preprocess=None, valid_type=ValidInputType.FLAC) is flac_af
+
+    # get_pcm must not inflate 16-bit 48 kHz audio to 24-bit when Resample does not run.
+    wav_16 = tmp_path / "s16.wav"
+    _run_ffmpeg("-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=0.1", "-c:a", "pcm_s16le", str(wav_16))
+    wav_af = AudioFile.from_file(wav_16, None)
+    pcm_out = get_pcm(wav_af, wav_af.get_trackinfo(), supports_pipe=False, preprocess=[Resample(depth=16, sample_rate=48000)])
+    assert isinstance(pcm_out, AudioFile)
+    assert pcm_out.get_trackinfo().bit_depth == 16
+
+
+def test_ffmpeg_xhe_aac_extract_trim_and_concat() -> None:
+    extracted = FFMpeg.Extractor(track=0, preserve_delay=False).extract_audio(sample_file_xhe_aac)
+    assert extracted.file.suffix == ".m4a"
+    orig_samples = get_total_samples(extracted.file)
+
+    prepended = FFMpeg.Trimmer(trim=(-500, None), trim_use_ms=True).trim_audio(extracted)
+    assert prepended.file.suffix == ".m4a"
+    assert get_total_samples(prepended.file) - orig_samples == 23552
+    assert prepended.container_delay == 9
+
+    cut = FFMpeg.Trimmer(trim=(405, None), trim_use_ms=True).trim_audio(extracted)
+    assert get_total_samples(cut.file) - orig_samples == -19456
+    assert cut.container_delay == 0
+
+    multi = FFMpeg.Trimmer(trim=[(0, 300), (500, 800)], trim_use_ms=True).trim_audio(extracted)
+    assert get_total_samples(multi.file) == 29696
+
+    joined = FFMpeg.Concat([multi, multi]).concat_audio()
+    assert joined.file.suffix == ".m4a"
+    assert get_total_samples(joined.file) == get_total_samples(multi.file) * 2

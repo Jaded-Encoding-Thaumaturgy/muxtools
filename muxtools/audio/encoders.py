@@ -53,7 +53,7 @@ class FLAC(LosslessEncoder):
             args.append("--verify")
 
         if self.threads or self.threads is None:
-            if not version or re.search(r"1\.[2|3|4]\.\d+?", version):
+            if not version or re.search(r"1\.[234]\.\d+?", version):
                 warn("Using outdated FLAC encoder that does not support threading!", self)
             else:
                 if self.threads is None:
@@ -133,7 +133,7 @@ class FF_FLAC(LosslessEncoder):
 
     def _base_command(self, fileIn: AudioFile, compression: int = 0) -> list[str]:
         # fmt: off
-        args = [get_executable("ffmpeg"), "-hide_banner", "-i", str(fileIn.file.resolve()), "-map", "0:a:0", "-c:a", "flac", "-compression_level", str(compression)]
+        args = [get_executable("ffmpeg"), "-y", "-hide_banner", "-i", str(fileIn.file.resolve()), "-map", "0:a:0", "-c:a", "flac", "-compression_level", str(compression)]
         minfo = fileIn.get_trackinfo()
         args.extend(get_preprocess_args(fileIn, self.preprocess, minfo, self) + self.get_custom_args())
         return args
@@ -334,7 +334,7 @@ class FDK_AAC(Encoder):
             args.extend(self.get_custom_args() + ["-o", str(output), str(source.file)])
         else:
             tags.update(ENCODER="ffmpeg -c:a libfdk_aac")
-            args = [exe, "-hide_banner", "-i", str(fileIn.file), "-map", "0:a:0", "-c:a", "libfdk_aac", "-cutoff", str(self.cutoff)]
+            args = [exe, "-y", "-hide_banner", "-i", str(fileIn.file), "-map", "0:a:0", "-c:a", "libfdk_aac", "-cutoff", str(self.cutoff)]
             if self.bitrate_mode > 0:
                 args.extend(["-vbr", str(self.bitrate_mode)])
             else:

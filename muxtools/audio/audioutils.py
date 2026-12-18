@@ -5,6 +5,7 @@ from datetime import timedelta
 from typing import Any, Literal, overload
 from collections.abc import Sequence
 
+from ._ffmpeg import pcm_codec_for_depth
 from .preprocess import Preprocessor, Resample
 from ..utils.files import make_output, ensure_path_exists
 from ..muxing.muxfiles import AudioFile
@@ -75,10 +76,14 @@ def ensure_valid_in(
 
     if (form == AudioFormat.PCM and container.format_name.lower() == "wav") and wont_process:
         return fileIn
+    if (
+        (valid_type == ValidInputType.FLAC or valid_type.allows_flac())
+        and (form == AudioFormat.FLAC and container.format_name.lower() == "flac")
+        and wont_process
+    ):
+        return fileIn
     if valid_type.allows_flac():
         valid_type = valid_type.remove_flac()
-        if (form == AudioFormat.FLAC and container.format_name.lower() == "flac") and wont_process:
-            return fileIn
 
     if valid_type == ValidInputType.FLAC:
         from .encoders import FF_FLAC
@@ -120,23 +125,14 @@ def get_pcm(
     caller: Any = None,
 ) -> AudioFile | subprocess.Popen:
     ffmpeg = get_executable("ffmpeg")
-    args = [ffmpeg, "-i", str(fileIn.file), "-map", "0:a:0"]
-    codec = "pcm_s16le" if (track_info.bit_depth or 16) == 16 else "pcm_s24le"
-    filters = list[str]()
     preprocess = sanitize_pre(preprocess)
+    args = [ffmpeg, "-y", "-i", str(fileIn.file), "-map", "0:a:0"]
+    args.extend(get_preprocess_args(fileIn, preprocess, track_info, caller))
+    target_depth = track_info.bit_depth or 16
     for pre in preprocess:
-        can_run = pre.can_run(track_info, preprocess)
-        if can_run:
-            pre.analyze(fileIn)
-            args.extend(pre.get_args(caller=caller))
-            filt = pre.get_filter(caller=caller)
-            if filt:
-                filters.append(filt)
-        if isinstance(pre, Resample):
-            codec = "pcm_s16le" if can_run and (pre.depth or (track_info.bit_depth or 16)) == 16 else "pcm_s24le"
-    if filters:
-        args.extend(["-filter:a", ",".join(filters)])
-    args.extend(["-c:a", codec])
+        if isinstance(pre, Resample) and pre.can_run(track_info, preprocess) and pre.depth:
+            target_depth = pre.depth
+    args.extend(["-c:a", pcm_codec_for_depth(target_depth)])
     if valid_type == ValidInputType.RF64:
         args.extend(["-rf64", "auto"])
         output = make_output(fileIn.file, "wav", "ffmpeg", temp=True)

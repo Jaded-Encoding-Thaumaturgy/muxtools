@@ -1,6 +1,5 @@
-import os
 import re
-import subprocess
+from shlex import split as splitcommand
 from typing import Any
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -10,6 +9,7 @@ from ..utils.log import error, debug
 from ..utils.types import DitherType
 from ..muxing.muxfiles import AudioFile
 from ..utils.download import get_executable
+from ..utils.env import communicate_stdout
 from ..utils.files import ensure_path_exists
 from ..utils.probe import TrackInfo
 
@@ -68,21 +68,16 @@ class Resample(Preprocessor):
                 ),
                 caller,
             )
-        return (
-            []
-            if not self.depth
-            else ["-sample_fmt", f"s{self.depth}"]
-            + [
-                "-ar",
-                str(self.sample_rate),
-                "-resampler",
-                "soxr",
-                "-precision",
-                "24",
-                "-dither_method",
-                self.dither.name.lower(),
-            ]
-        )
+        return ([] if not self.depth else ["-sample_fmt", f"s{self.depth}"]) + [
+            "-ar",
+            str(self.sample_rate),
+            "-resampler",
+            "soxr",
+            "-precision",
+            "24",
+            "-dither_method",
+            self.dither.name.lower(),
+        ]
 
 
 class classproperty(object):
@@ -176,7 +171,6 @@ class Loudnorm(Preprocessor):
     def analyze(self, file: AudioFile):
         debug("Analyzing file loudness...", self)
         ffmpeg = get_executable("ffmpeg")
-        out_var = "NUL" if os.name == "nt" else "/dev/null"
         args = [
             ffmpeg,
             "-y",
@@ -186,13 +180,14 @@ class Loudnorm(Preprocessor):
             "-map",
             "0:a:0",
             "-filter:a",
-            "loudnorm=print_format=json",
+            f"loudnorm=I={self.i}:LRA={self.lra}:TP={self.tp}:print_format=json",
             "-f",
             "null",
-            out_var,
+            "-",
         ]
-        out = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="ignore")
-        output = (out.stderr or "") + (out.stdout or "")
+        rc, output = communicate_stdout(args)
+        if rc != 0:
+            raise error("Could not properly measure the input file!", self)
         output = output.replace("\n", "").replace("\r", "")
         i_match = re.findall(r"input_i.+?(-?\d+(?:\.\d+)?)", output, re.I)
         tp_match = re.findall(r"input_tp.+?(-?\d+(?:\.\d+)?)", output, re.I)
@@ -242,6 +237,6 @@ class CustomPreprocessor(Preprocessor):
         return self.filt
 
     def get_args(self, caller: Any = None) -> Sequence[str]:
-        if isinstance(self.args, str) and not isinstance(self.args, Sequence):
-            self.args = [self.args]
+        if isinstance(self.args, str):
+            return splitcommand(self.args)
         return list(self.args) if self.args else []

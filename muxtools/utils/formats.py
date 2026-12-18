@@ -88,7 +88,7 @@ class AudioFormat(Enum):
     """[Dolby Digital Plus](https://en.wikipedia.org/wiki/Dolby_Digital_Plus) with [Atmos](https://en.wikipedia.org/wiki/Dolby_Atmos) metadata."""
     AAC = "AAC", "aac", "AAC (Advanced Audio Coding)", True
     """[Advanced Audio Coding](https://en.wikipedia.org/wiki/Advanced_Audio_Coding)"""
-    AAC_XHE = "xHE-AAC", "aac", "AAC (Advanced Audio Coding)", True, None, "xHE-AAC"
+    AAC_XHE = "xHE-AAC", "aac", "AAC (Advanced Audio Coding)", True, "m4a", "xHE-AAC"
     """
     A profile of AAC also sometimes known as [USAC](https://en.wikipedia.org/wiki/Unified_Speech_and_Audio_Coding).\n
     Compat for this is still not a given outside of mobile devices so transcoding may be recommended.

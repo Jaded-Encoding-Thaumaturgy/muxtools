@@ -5,7 +5,7 @@ from re import Pattern, compile
 from threading import Thread
 from dataclasses import dataclass
 from shlex import split as splitcmd
-from subprocess import Popen, PIPE, STDOUT, TimeoutExpired
+from subprocess import DEVNULL, Popen, PIPE, STDOUT, TimeoutExpired
 
 from .convert import timedelta_from_formatted
 
@@ -63,6 +63,8 @@ def run_cmd_pb(cmd: str | list[str], silent: bool = True, pbc: ProgressBarConfig
     upstream = kwargs["stdin"] if isinstance(kwargs.get("stdin"), Popen) else None
     if upstream is not None:
         kwargs["stdin"] = upstream.stdout
+    else:
+        kwargs.setdefault("stdin", DEVNULL)
 
     upstream_err: list[str] = []
     err_thread: Thread | None = None

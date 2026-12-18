@@ -17,6 +17,7 @@ from ..utils.parsing import parse_audioinfo
 SILENCE_THRESHOLD_DB = -60.0
 SILENCE_MIN_DURATION = 0.25
 
+_CONTAINER_FORMATS = (AudioFormat.OPUS, AudioFormat.VORBIS, AudioFormat.AAC_XHE)
 _PEAK_DB_RE = re.compile(r"Peak level dB:\s*([-\w.]+)")
 _SILENCE_START_RE = re.compile(r"silence_start:\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)")
 _DECODE_ERROR_MARKERS = (
@@ -31,12 +32,44 @@ def escape_concat_name(s: str) -> str:
     return "'" + s.replace("'", "'\\''") + "'"
 
 
+def pcm_codec_for_depth(depth: int | None) -> str:
+    return "pcm_s16le" if (depth or 16) <= 16 else "pcm_s24le"
+
+
 def format_output_args(form: AudioFormat) -> list[str]:
     if form.codec_name == "dts":
         return ["-f", "dts"]
     if form == AudioFormat.MP3:
         return ["-map_metadata", "-1", "-write_xing", "0", "-id3v2_version", "0"]
     return []
+
+
+def copy_stream_args(
+    executable: str,
+    source: Path,
+    output: Path,
+    *,
+    pre_in: Sequence[str] = (),
+    post_in: Sequence[str] = (),
+    extra_out: Sequence[str] = (),
+) -> list[str]:
+    return [
+        executable,
+        "-y",
+        "-hide_banner",
+        *pre_in,
+        "-i",
+        str(source.resolve()),
+        *post_in,
+        "-map",
+        "0:a:0",
+        "-map_chapters",
+        "-1",
+        "-c:a",
+        "copy",
+        *extra_out,
+        str(output.resolve()),
+    ]
 
 
 def calc_prepend_frames(pad_seconds: Fraction, frame_samples: int, sample_rate: int) -> tuple[int, int]:
@@ -68,7 +101,7 @@ def calc_cut_seek(
     return seek_sec, actual_cut, remaining_ms
 
 
-def probe_stream_timing(file: Path, sample_rate: int, caller: Any = None) -> tuple[int, Fraction]:
+def probe_stream_timing(file: Path, sample_rate: int, caller: Any = None, need_frame_samples: bool = True) -> tuple[int, Fraction]:
     """Probes `(frame_samples, first_pts_seconds)` relative to container `start_time`."""
     args = [
         get_executable("ffprobe"),
@@ -98,6 +131,8 @@ def probe_stream_timing(file: Path, sample_rate: int, caller: Any = None) -> tup
                 if pts is not None:
                     first_pts = int(pts) * tb - fmt_start
                     break
+            if not need_frame_samples:
+                return 0, first_pts
             # Coarse container timebases (e.g. 1/1000 in MKV) quantize packet durations; fall back to decoded frame size.
             if tb * sample_rate <= 1:
                 for pkt in packets:
@@ -107,6 +142,8 @@ def probe_stream_timing(file: Path, sample_rate: int, caller: Any = None) -> tup
                             return samples, first_pts
     except Exception:
         pass
+    if not need_frame_samples:
+        return 0, first_pts
     return parse_audioinfo(file, is_thd=True, caller=caller).num_samples(), first_pts
 
 
@@ -166,24 +203,9 @@ def _extract_packet(
     seek_seconds: float | None = None,
     quiet: bool = True,
 ) -> bool:
-    args = [executable, "-y", "-hide_banner", "-i", str(source.resolve())]
-    if seek_seconds is not None:
-        # Output -ss guarantees landing on a keyframe (e.g. TrueHD major sync) and avoids Ogg negative granule positions.
-        args.extend(["-ss", f"{seek_seconds:.6f}", "-avoid_negative_ts", "make_zero"])
-    args.extend(
-        [
-            "-map",
-            "0:a:0",
-            "-map_chapters",
-            "-1",
-            "-c:a",
-            "copy",
-            "-frames:a",
-            "1",
-            *format_output_args(form),
-            str(output.resolve()),
-        ]
-    )
+    # Output -ss guarantees landing on a keyframe (e.g. TrueHD major sync) and avoids Ogg negative granule positions.
+    post_in = ["-ss", f"{seek_seconds:.6f}", "-avoid_negative_ts", "make_zero"] if seek_seconds is not None else []
+    args = copy_stream_args(executable, source, output, post_in=post_in, extra_out=["-frames:a", "1", *format_output_args(form)])
     rc = communicate_stdout(args)[0] if seek_seconds is not None else run_commandline(args, quiet)
     return rc == 0 and output.exists() and output.stat().st_size > 0
 
@@ -199,22 +221,7 @@ def _loop_container_packet(
 ) -> Path | None:
     if repeat_count <= 1:
         return pad_packet
-    args = [
-        executable,
-        "-y",
-        "-hide_banner",
-        "-stream_loop",
-        str(repeat_count - 1),
-        "-i",
-        str(pad_packet.resolve()),
-        "-map",
-        "0:a:0",
-        "-map_chapters",
-        "-1",
-        "-c:a",
-        "copy",
-        str(output.resolve()),
-    ]
+    args = copy_stream_args(executable, pad_packet, output, pre_in=["-stream_loop", str(repeat_count - 1)])
     if suppress_errors:
         rc, _ = communicate_stdout(args)
         return output if rc == 0 and output.exists() else None
@@ -228,7 +235,7 @@ def _measure_packet_peak_db(executable: str, packet_file: Path, form: AudioForma
     doubled_path: Path | None = None
     input_fmt_args: list[str] = []
     try:
-        if form not in (AudioFormat.OPUS, AudioFormat.VORBIS):
+        if form not in _CONTAINER_FORMATS:
             # Doubling handles MP3's 2-frame demuxer minimum and QMF/MDCT filterbank priming (AAC/DTS);
             # explicit -f avoids raw probe thresholds failing on short TrueHD/DTS-HD/DTS:X probes.
             pkt_bytes = packet_file.read_bytes()
@@ -238,8 +245,8 @@ def _measure_packet_peak_db(executable: str, packet_file: Path, form: AudioForma
             doubled_path.write_bytes(pkt_bytes * 2)
             probe_target = doubled_path
             input_fmt_args = ["-f", form.codec_name]
-        elif form == AudioFormat.VORBIS:
-            # Single-packet Vorbis has 0 granule duration due to MDCT overlap-add; remux 2 copies to decode a full frame.
+        elif form in (AudioFormat.VORBIS, AudioFormat.AAC_XHE):
+            # Single-packet Vorbis has 0 granule duration and xHE-AAC uses MDCT overlap-add; remux 2 copies to decode a full frame.
             doubled_path = temp_dir / f"{packet_file.stem}_probe.{form.extension}"
             if _loop_container_packet(executable, packet_file, 2, doubled_path, suppress_errors=True) is None:
                 return None
@@ -363,10 +370,11 @@ def _select_pad_packet(
     return pkt0
 
 
-def _concat_streams(
+def concat_copy_streams(
     executable: str,
     parts: Sequence[Path],
     output: Path,
+    form: AudioFormat | None = None,
     quiet: bool = True,
     caller: Any = None,
 ) -> None:
@@ -374,26 +382,41 @@ def _concat_streams(
     concat_file = get_temp_workdir() / "concat.txt"
     with concat_file.open("w", encoding="utf-8") as f:
         f.writelines([f"file {escape_concat_name(str(p.resolve()))}\n" for p in parts])
-    args = [
-        executable,
-        "-y",
-        "-hide_banner",
-        "-f",
-        "concat",
-        "-safe",
-        "0",
-        "-i",
-        str(concat_file.resolve()),
-        "-map",
-        "0:a:0",
-        "-map_chapters",
-        "-1",
-        "-c:a",
-        "copy",
-        str(output.resolve()),
-    ]
+    extra_out = format_output_args(form) if form is not None else ()
+    args = copy_stream_args(executable, concat_file, output, pre_in=["-f", "concat", "-safe", "0"], extra_out=extra_out)
     if run_commandline(args, quiet) != 0:
-        raise error("Failed to concatenate trimmed audio using FFMPEG!", caller or "FFMpeg")
+        raise error("Failed to concatenate audio using FFMPEG!", caller or "FFMpeg")
+
+
+def concat_lossless_streams(
+    executable: str,
+    parts: Sequence[Path],
+    output: Path,
+    quiet: bool = True,
+    caller: Any = None,
+) -> None:
+    """Concatenates audio parts via FFmpeg's concat filter into level-0 FLAC."""
+    args = [executable, "-y", "-hide_banner"]
+    for p in parts:
+        args.extend(["-i", str(p.resolve())])
+    concat_inputs = "".join(f"[{i}:a:0]" for i in range(len(parts)))
+    args.extend(
+        [
+            "-filter_complex",
+            f"{concat_inputs}concat=n={len(parts)}:v=0:a=1[out]",
+            "-map",
+            "[out]",
+            "-map_chapters",
+            "-1",
+            "-c:a",
+            "flac",
+            "-compression_level",
+            "0",
+            str(output.resolve()),
+        ]
+    )
+    if run_commandline(args, quiet) != 0:
+        raise error("Failed to concatenate audio using FFMPEG!", caller or "FFMpeg")
 
 
 def assemble_copy_streams(
@@ -405,6 +428,7 @@ def assemble_copy_streams(
     output: Path,
     pad_seconds: Fraction = Fraction(0),
     find_silent: bool = True,
+    frame_samples: int = 0,
     quiet: bool = True,
     caller: Any = None,
 ) -> int:
@@ -414,14 +438,15 @@ def assemble_copy_streams(
     """
     caller = caller or "FFMpeg"
     temp_dir = get_temp_workdir()
-    is_ogg = form in (AudioFormat.OPUS, AudioFormat.VORBIS)
+    is_container = form in _CONTAINER_FORMATS
 
     prepend_count = 0
     remaining_delay = 0
     pad_pkt: Path | None = None
 
     if pad_seconds > 0:
-        frame_samples = probe_stream_timing(parts[0], sample_rate, caller)[0] or probe_stream_timing(source, sample_rate, caller)[0]
+        if frame_samples <= 0:
+            frame_samples = probe_stream_timing(parts[0], sample_rate, caller)[0] or probe_stream_timing(source, sample_rate, caller)[0]
         if frame_samples <= 0:
             raise error("Could not determine audio frame duration for prepending silence!", caller)
 
@@ -429,7 +454,7 @@ def assemble_copy_streams(
 
         if prepend_count > 0:
             pad_pkt = _select_pad_packet(executable, source, form, temp_dir, find_silent, quiet, caller)
-            if is_ogg:
+            if is_container:
                 pad_samples = probe_stream_timing(pad_pkt, sample_rate, caller)[0]
                 if pad_samples > 0 and pad_samples != frame_samples:
                     frame_samples = pad_samples
@@ -442,7 +467,7 @@ def assemble_copy_streams(
         shutil.move(str(parts[0]), str(output))
         return remaining_delay
 
-    if not is_ogg:
+    if not is_container:
         if len(parts) > 1 and prepend_count == 0:
             info("Concatenating the tracks...", caller)
         with output.open("wb") as out_f:
@@ -464,24 +489,10 @@ def assemble_copy_streams(
         if form == AudioFormat.VORBIS:
             # Concat directly into Ogg creates a chained bitstream that mkvmerge truncates at the first EOS page.
             tmp_mka = temp_dir / f"{source.stem}_concat.mka"
-            _concat_streams(executable, parts, tmp_mka, quiet, caller)
-            remux_args = [
-                executable,
-                "-y",
-                "-hide_banner",
-                "-i",
-                str(tmp_mka.resolve()),
-                "-map",
-                "0:a:0",
-                "-map_chapters",
-                "-1",
-                "-c:a",
-                "copy",
-                str(output.resolve()),
-            ]
-            if run_commandline(remux_args, quiet) != 0:
+            concat_copy_streams(executable, parts, tmp_mka, quiet=quiet, caller=caller)
+            if run_commandline(copy_stream_args(executable, tmp_mka, output), quiet) != 0:
                 raise error("Failed to remux concatenated audio using FFMPEG!", caller)
         else:
-            _concat_streams(executable, parts, output, quiet, caller)
+            concat_copy_streams(executable, parts, output, quiet=quiet, caller=caller)
 
     return remaining_delay
