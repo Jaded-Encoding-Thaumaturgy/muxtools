@@ -18,7 +18,7 @@ from muxtools import (
     get_executable,
     get_workdir,
 )
-from muxtools.audio._ffmpeg import calc_prepend_frames, format_output_args
+from muxtools.audio._ffmpeg import calc_cut_seek, calc_prepend_frames, format_output_args
 from muxtools.audio.audioutils import sanitize_trims
 from muxtools.utils.env import communicate_stdout, run_commandline
 from muxtools.utils.log import LoggingException
@@ -35,6 +35,8 @@ sample_file_thd_fake24 = test_dir / "test-data" / "audio" / "thd_source_fake24.t
 sample_file_ddp_atmos = test_dir / "test-data" / "sample-files" / "H264-DDP-Atmos-sample.mkv"
 sample_file_thd_atmos = test_dir / "test-data" / "sample-files" / "H264-THD-Atmos-PCM-DTS-HeadphoneX-sample.m2ts"
 sample_file_dtsx = test_dir / "test-data" / "sample-files" / "H264-DTS-X-sample.mkv"
+sample_file_dts_mkv = test_dir / "test-data" / "sample-files" / "H264-DTS-sample.mkv"
+sample_file_opus_mkv = test_dir / "test-data" / "sample-files" / "H265-Opus-AAC-sample.mkv"
 
 
 def _run_ffmpeg(*args: str) -> None:
@@ -115,7 +117,7 @@ def _baseline_file(src: Path, ext: str, tmp_path: Path) -> Path:
         return src
     # Strip Xing/ID3 headers so baseline priming matches elementary MP3 output
     baseline = tmp_path / f"{src.stem}_raw.mp3"
-    _run_ffmpeg("-i", str(src), "-map", "0:a:0", "-c:a", "copy", *format_output_args(AudioFormat.MP3, raw_elementary=True), str(baseline))
+    _run_ffmpeg("-i", str(src), "-map", "0:a:0", "-c:a", "copy", *format_output_args(AudioFormat.MP3), str(baseline))
     return baseline
 
 
@@ -139,10 +141,13 @@ def test_lossy_multi_trim_starts_at_zero(preserve_delay: bool) -> None:
     source = AudioFile.from_file(sample_file_aac, None)
     source.container_delay = 123
 
+    single = FFMpeg.Trimmer(trim=(0, 48)).trim_audio(source)
     out = FFMpeg.Trimmer(trim=[(0, 24), (24, 48)], preserve_delay=preserve_delay).trim_audio(source)
 
     assert out.file.exists()
     assert out.container_delay == (123 if preserve_delay else 0)
+    # Contiguous splice must not duplicate or drop frames at the boundary (even with negative first_pts in .m4a).
+    assert get_md5_for_stream(out.file) == get_md5_for_stream(single.file)
 
 
 @pytest.mark.parametrize("sample_file", [sample_file_flac, sample_file_wav])
@@ -245,6 +250,30 @@ def test_calc_prepend_frames() -> None:
     assert calc_prepend_frames(Fraction(390, 1000), 1536, 48000) == (12, 6)
     assert calc_prepend_frames(Fraction(5, 1000), 1536, 48000) == (0, 5)
     assert calc_prepend_frames(Fraction(1001, 1000), 40, 48000) == (1201, 0)
+
+
+def test_calc_cut_seek() -> None:
+    # Sub-frame cut -> no seek, negative remaining delay
+    assert calc_cut_seek(Fraction(5, 1000), 1536, 48000) == (None, Fraction(0), -5)
+    assert calc_cut_seek(Fraction(5, 1000), 960, 48000, Fraction(-312, 48000)) == (None, Fraction(0), -5)
+    # Exact frame boundary (Opus 400ms with -6.5ms pre_skip)
+    assert calc_cut_seek(Fraction(400, 1000), 960, 48000, Fraction(-312, 48000)) == (
+        Fraction(-312, 48000) + Fraction(39, 2) * Fraction(960, 48000),
+        Fraction(400, 1000),
+        0,
+    )
+    # Lower/upper half rounding (matches eac3to nearest-frame rounding)
+    assert calc_cut_seek(Fraction(405, 1000), 1536, 48000)[1:] == (Fraction(13 * 1536, 48000), 11)
+    assert calc_cut_seek(Fraction(417, 1000), 1536, 48000)[1:] == (Fraction(13 * 1536, 48000), -1)
+    assert calc_cut_seek(Fraction(417, 1000), 1024, 48000)[1:] == (Fraction(20 * 1024, 48000), 10)
+    assert calc_cut_seek(Fraction(405, 1000), 960, 48000, Fraction(-312, 48000))[1:] == (Fraction(400, 1000), -5)
+    assert calc_cut_seek(Fraction(417, 1000), 960, 48000, Fraction(-312, 48000))[1:] == (Fraction(420, 1000), 3)
+    # Negative seek_sec must not be clamped to 0 on multi-frame negative first_pts (e.g. .m4a elst)
+    assert calc_cut_seek(Fraction(20, 1000), 1024, 48000, Fraction(-2048, 48000)) == (
+        Fraction(-1536, 48000),
+        Fraction(1024, 48000),
+        1,
+    )
 
 
 def test_sanitize_trims_prepend_without_num_frames() -> None:
@@ -481,3 +510,168 @@ def test_ffmpeg_prepend_atmos_and_dtsx(
         assert get_md5_for_stream(out.file, added) == orig_md5
     else:
         assert out.file.read_bytes().endswith(extracted.file.read_bytes())
+
+
+@pytest.mark.parametrize(
+    ("name", "ext", "codec_args", "frame_samples", "cut_ms", "expected_dropped_frames", "expected_delay"),
+    [
+        ("aac_405", "aac", ["-c:a", "aac", "-b:a", "128k"], 1024, 405, 19, 0),
+        ("aac_417", "aac", ["-c:a", "aac", "-b:a", "128k"], 1024, 417, 20, 10),
+        ("aac_5", "aac", ["-c:a", "aac", "-b:a", "128k"], 1024, 5, 0, -5),
+        ("ac3_405", "ac3", ["-c:a", "ac3", "-b:a", "192k"], 1536, 405, 13, 11),
+        ("ac3_417", "ac3", ["-c:a", "ac3", "-b:a", "192k"], 1536, 417, 13, -1),
+        ("eac3_405", "eac3", ["-c:a", "eac3", "-b:a", "192k"], 1536, 405, 13, 11),
+        ("mp3_405", "mp3", ["-c:a", "libmp3lame", "-b:a", "192k"], 1152, 405, 17, 3),
+        ("dts_405", "dts", ["-c:a", "dca", "-strict", "-2", "-b:a", "768k", "-f", "dts"], 512, 405, 38, 0),
+        ("dts_417", "dts", ["-c:a", "dca", "-strict", "-2", "-b:a", "768k", "-f", "dts"], 512, 417, 39, -1),
+        ("opus_405", "opus", ["-c:a", "libopus", "-b:a", "128k"], 960, 405, 20, -5),
+        ("opus_417", "opus", ["-c:a", "libopus", "-b:a", "128k"], 960, 417, 21, 3),
+        ("opus_5", "opus", ["-c:a", "libopus", "-b:a", "128k"], 960, 5, 0, -5),
+    ],
+)
+def test_ffmpeg_positive_trim_codecs(
+    tmp_path: Path,
+    name: str,
+    ext: str,
+    codec_args: list[str],
+    frame_samples: int,
+    cut_ms: int,
+    expected_dropped_frames: int,
+    expected_delay: int,
+) -> None:
+    src = make_synth_audio(tmp_path, name, ext, codec_args, loud_start=False)
+    baseline = _baseline_file(src, ext, tmp_path)
+    orig_samples = get_total_samples(baseline)
+
+    # Pass src directly (including Xing/LAME MP3 with non-zero format.start_time).
+    out = FFMpeg.Trimmer(trim=(cut_ms, None), trim_use_ms=True).trim_audio(src)
+
+    dropped = orig_samples - get_total_samples(out.file)
+    assert dropped == expected_dropped_frames * frame_samples
+    assert out.container_delay == expected_delay
+
+
+@pytest.mark.parametrize("preserve_delay", [False, True])
+def test_ffmpeg_positive_trim_aac_m4a_and_multi(preserve_delay: bool) -> None:
+    source = AudioFile.from_file(sample_file_aac, None)
+    source.container_delay = 123
+
+    baseline = FFMpeg.Trimmer(trim=(0, None)).trim_audio(source)
+    orig_samples = get_total_samples(baseline.file)
+
+    # Small 1-frame cut on negative-first_pts .m4a (requires negative -ss, must drop exact 1 frame)
+    out_small = FFMpeg.Trimmer(trim=(20, None), trim_use_ms=True).trim_audio(source)
+    assert orig_samples - get_total_samples(out_small.file) == 1024
+    assert out_small.container_delay == 1
+
+    out = FFMpeg.Trimmer(trim=(417, None), trim_use_ms=True, preserve_delay=preserve_delay).trim_audio(source)
+    assert orig_samples - get_total_samples(out.file) == 20 * 1024
+    assert out.container_delay == (10 + 123 if preserve_delay else 10)
+
+    out_multi = FFMpeg.Trimmer(trim=[(417, 900), (1100, 1500)], trim_use_ms=True, preserve_delay=preserve_delay).trim_audio(source)
+    assert out_multi.file.exists()
+    assert out_multi.container_delay == (10 + 123 if preserve_delay else 10)
+    # Expected ~883 ms of audio across the two trimmed segments
+    assert abs(get_total_samples(out_multi.file) - round(0.883 * 48000)) <= 2 * 1024
+
+
+def test_ffmpeg_positive_trim_atmos_and_dtsx() -> None:
+    # DDP Atmos (fixed 32 ms frames)
+    ddp = FFMpeg.Extractor(track=0).extract_audio(sample_file_ddp_atmos)
+    ddp_orig = get_total_samples(ddp.file)
+    ddp_out = FFMpeg.Trimmer(trim=(405, None), trim_use_ms=True).trim_audio(ddp)
+    assert ddp_orig - get_total_samples(ddp_out.file) == 13 * 1536
+    assert ddp_out.container_delay == 11
+
+    # DTS:X (fixed 10.67 ms frames)
+    dtsx = FFMpeg.Extractor(track=0).extract_audio(sample_file_dtsx)
+    dtsx_orig = get_total_samples(dtsx.file)
+    dtsx_out = FFMpeg.Trimmer(trim=(417, None), trim_use_ms=True).trim_audio(dtsx)
+    assert dtsx_orig - get_total_samples(dtsx_out.file) == 39 * 512
+    assert dtsx_out.container_delay == -1
+
+    # TrueHD Atmos (major-sync keyframes ~103.33 ms apart)
+    thd = FFMpeg.Extractor(track=1).extract_audio(sample_file_thd_atmos)
+    thd_orig = get_total_samples(thd.file)
+    thd_out = FFMpeg.Trimmer(trim=(405, None), trim_use_ms=True).trim_audio(thd)
+    thd_dropped = thd_orig - get_total_samples(thd_out.file)
+    assert abs((thd_dropped * 1000 / 48000 - 405) - thd_out.container_delay) <= 0.5
+    assert thd_out.container_delay == 8
+
+    # Bounded TrueHD Atmos cut must end at target_end (not target_end - residual)
+    thd_bounded = FFMpeg.Trimmer(trim=(405, 800), trim_use_ms=True).trim_audio(thd)
+    expected_ms = 800 - (thd_dropped * 1000 / 48000)
+    assert abs(get_total_samples(thd_bounded.file) * 1000 / 48000 - expected_ms) <= 1.0
+    assert thd_bounded.container_delay == 8
+
+    # Sub-keyframe cut (5 ms < 98.33 ms to next major sync): skips seek and applies -5 ms container delay
+    thd_sub = FFMpeg.Trimmer(trim=(5, None), trim_use_ms=True).trim_audio(thd)
+    assert get_total_samples(thd_sub.file) == thd_orig
+    assert thd_sub.container_delay == -5
+
+
+def test_ffmpeg_positive_trim_containers_vorbis_and_errors(tmp_path: Path) -> None:
+    # Direct MKV with coarse 1/1000 timebase (DTS 10.67 ms frames must not quantize to 480 samples)
+    dts_base = FFMpeg.Trimmer(trim=(0, None)).trim_audio(sample_file_dts_mkv)
+    dts_cut = FFMpeg.Trimmer(trim=(405, None), trim_use_ms=True).trim_audio(sample_file_dts_mkv)
+    assert get_total_samples(dts_base.file) - get_total_samples(dts_cut.file) == 38 * 512
+    assert dts_cut.container_delay == 0
+
+    # Direct MKV with non-zero start_time (Opus 7 ms MKV rounding vs 6.5 ms OpusHead pre_skip -> exact 20 packets dropped)
+    opus_base = FFMpeg.Trimmer(trim=(0, None)).trim_audio(sample_file_opus_mkv)
+    opus_cut = FFMpeg.Trimmer(trim=(405, None), trim_use_ms=True).trim_audio(sample_file_opus_mkv)
+    rc_b, pkts_b = communicate_stdout(
+        [
+            get_executable("ffprobe"),
+            "-v",
+            "quiet",
+            "-count_packets",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=nb_read_packets",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(opus_base.file),
+        ]
+    )
+    rc_c, pkts_c = communicate_stdout(
+        [
+            get_executable("ffprobe"),
+            "-v",
+            "quiet",
+            "-count_packets",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=nb_read_packets",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(opus_cut.file),
+        ]
+    )
+    assert rc_b == 0 and rc_c == 0
+    assert int(pkts_b.strip()) - int(pkts_c.strip()) == 20
+    assert opus_cut.container_delay == -5
+
+    # Vorbis positive cut includes packet-0 priming duration in residual delay
+    ogg = make_synth_audio(tmp_path, "vorbis_cut", "ogg", ["-c:a", "vorbis", "-strict", "-2", "-b:a", "128k"], loud_start=True)
+    # Silence region starts at 1.0s; cutting 405ms moves silence earlier by actual_cut (~426.67ms)
+    ogg_cut = FFMpeg.Trimmer(trim=(405, None), trim_use_ms=True).trim_audio(ogg)
+    assert ogg_cut.container_delay >= 20
+    assert get_total_samples(ogg_cut.file) > 0
+
+    # Inverted sub-frame trims and zero-frame bounded trims must fail cleanly rather than succeeding or writing 0 bytes
+    with pytest.raises(LoggingException):
+        FFMpeg.Trimmer(trim=(5, 3), trim_use_ms=True).trim_audio(sample_file_aac)
+    with pytest.raises(LoggingException):
+        FFMpeg.Trimmer(trim=(17, 20), trim_use_ms=True).trim_audio(sample_file_aac)
+
+
+@pytest.mark.parametrize("sample_file", [sample_file_flac, sample_file_wav])
+@pytest.mark.parametrize("trim", [(1, 24), (24, None), [(2, 10), (14, 24)]])
+def test_ffmpeg_positive_trim_lossless_matches_sox(sample_file: Path, trim) -> None:
+    sox_out = Sox(trim=trim).trim_audio(sample_file)
+    ff_out = FFMpeg.Trimmer(trim=trim).trim_audio(sample_file)
+    assert get_md5_for_stream(ff_out.file) == get_md5_for_stream(sox_out.file)
+    assert ff_out.container_delay == 0

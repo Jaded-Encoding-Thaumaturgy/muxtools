@@ -31,10 +31,10 @@ def escape_concat_name(s: str) -> str:
     return "'" + s.replace("'", "'\\''") + "'"
 
 
-def format_output_args(form: AudioFormat, raw_elementary: bool = False) -> list[str]:
+def format_output_args(form: AudioFormat) -> list[str]:
     if form.codec_name == "dts":
         return ["-f", "dts"]
-    if form == AudioFormat.MP3 and raw_elementary:
+    if form == AudioFormat.MP3:
         return ["-map_metadata", "-1", "-write_xing", "0", "-id3v2_version", "0"]
     return []
 
@@ -50,7 +50,26 @@ def calc_prepend_frames(pad_seconds: Fraction, frame_samples: int, sample_rate: 
     return count, remaining_ms
 
 
-def _probe_packet_samples(file: Path, sample_rate: int, caller: Any = None) -> int:
+def calc_cut_seek(
+    target_seconds: Fraction, frame_samples: int, sample_rate: int, first_pts: Fraction = Fraction(0)
+) -> tuple[Fraction | None, Fraction, int]:
+    """
+    Computes the output `-ss` seek target (offset by -0.5 frame so FFmpeg's ceil-seeking
+    drops the nearest integer number of frames), the actual cut duration, and the remaining
+    sub-frame container delay in ms (positive if over-cut, negative if under-cut).
+    """
+    frame_duration = Fraction(frame_samples, sample_rate)
+    cut_count = round(target_seconds / frame_duration)
+    actual_cut = cut_count * frame_duration
+    remaining_ms = round((actual_cut - target_seconds) * 1000)
+    if cut_count <= 0:
+        return None, Fraction(0), remaining_ms
+    seek_sec = first_pts + (cut_count - Fraction(1, 2)) * frame_duration
+    return seek_sec, actual_cut, remaining_ms
+
+
+def probe_stream_timing(file: Path, sample_rate: int, caller: Any = None) -> tuple[int, Fraction]:
+    """Probes `(frame_samples, first_pts_seconds)` relative to container `start_time`."""
     args = [
         get_executable("ffprobe"),
         "-v",
@@ -58,26 +77,85 @@ def _probe_packet_samples(file: Path, sample_rate: int, caller: Any = None) -> i
         "-select_streams",
         "a:0",
         "-show_entries",
-        "stream=time_base:packet=duration",
+        "format=start_time:stream=time_base:packet=pts,duration",
         "-read_intervals",
         "%+#5",
         "-of",
         "json",
         str(file.resolve()),
     ]
+    first_pts = Fraction(0)
     try:
         rc, out = communicate_stdout(args)
         if rc == 0 and sample_rate > 0:
             data = json.loads(out)
             tb = Fraction(data["streams"][0]["time_base"])
-            for pkt in data.get("packets", ()):
-                dur = pkt.get("duration")
-                if dur is not None and str(dur).isdigit() and int(dur) > 0:
-                    if (samples := round(int(dur) * tb * sample_rate)) > 0:
-                        return samples
+            fmt_start_raw = data.get("format", {}).get("start_time")
+            fmt_start = Fraction(fmt_start_raw) if fmt_start_raw not in (None, "N/A") else Fraction(0)
+            packets = data.get("packets", ())
+            for pkt in packets:
+                pts = pkt.get("pts")
+                if pts is not None:
+                    first_pts = int(pts) * tb - fmt_start
+                    break
+            # Coarse container timebases (e.g. 1/1000 in MKV) quantize packet durations; fall back to decoded frame size.
+            if tb * sample_rate <= 1:
+                for pkt in packets:
+                    dur = pkt.get("duration")
+                    if dur is not None and str(dur).isdigit() and int(dur) > 0:
+                        if (samples := round(int(dur) * tb * sample_rate)) > 0:
+                            return samples, first_pts
     except Exception:
         pass
-    return parse_audioinfo(file, is_thd=True, caller=caller).num_samples()
+    return parse_audioinfo(file, is_thd=True, caller=caller).num_samples(), first_pts
+
+
+def probe_cut_residual(executable: str, source: Path, seek_seconds: Fraction, include_pkt0_dur: bool = False) -> Fraction | None:
+    """
+    Measures `actual_cut - seek_seconds` for codecs where FFmpeg output `-ss` snaps to a
+    keyframe or variable-length packet boundary (TrueHD Atmos major sync, Vorbis).
+    """
+    args = [
+        executable,
+        "-hide_banner",
+        "-v",
+        "error",
+        "-i",
+        str(source.resolve()),
+        "-ss",
+        f"{float(seek_seconds):.6f}",
+        "-copyts",
+        "-start_at_zero",
+        "-map",
+        "0:a:0",
+        "-c:a",
+        "copy",
+        "-frames:a",
+        "1",
+        "-f",
+        "framecrc",
+        "-",
+    ]
+    rc, out = communicate_stdout(args)
+    if rc != 0:
+        return None
+    tb: Fraction | None = None
+    for line in out.splitlines():
+        if line.startswith("#tb 0:"):
+            try:
+                tb = Fraction(line.split(":", 1)[1].strip())
+            except ValueError:
+                return None
+        elif line.startswith("0,") and tb is not None:
+            fields = line.split(",")
+            if len(fields) >= 3:
+                try:
+                    pts = int(fields[2].strip())
+                    dur = int(fields[3].strip()) if include_pkt0_dur and len(fields) >= 4 else 0
+                    return (pts + dur) * tb
+                except ValueError:
+                    return None
+    return None
 
 
 def _extract_packet(
@@ -102,7 +180,7 @@ def _extract_packet(
             "copy",
             "-frames:a",
             "1",
-            *format_output_args(form, raw_elementary=True),
+            *format_output_args(form),
             str(output.resolve()),
         ]
     )
@@ -285,15 +363,14 @@ def _select_pad_packet(
     return pkt0
 
 
-def concat_streams(
+def _concat_streams(
     executable: str,
     parts: Sequence[Path],
     output: Path,
-    codec_args: Sequence[str],
     quiet: bool = True,
     caller: Any = None,
 ) -> None:
-    """Concatenates audio parts using FFmpeg's concat demuxer."""
+    """Concatenates stream-copied audio parts using FFmpeg's concat demuxer."""
     concat_file = get_temp_workdir() / "concat.txt"
     with concat_file.open("w", encoding="utf-8") as f:
         f.writelines([f"file {escape_concat_name(str(p.resolve()))}\n" for p in parts])
@@ -311,54 +388,63 @@ def concat_streams(
         "0:a:0",
         "-map_chapters",
         "-1",
-        *codec_args,
+        "-c:a",
+        "copy",
         str(output.resolve()),
     ]
     if run_commandline(args, quiet) != 0:
         raise error("Failed to concatenate trimmed audio using FFMPEG!", caller or "FFMpeg")
 
 
-def prepend_copy_streams(
+def assemble_copy_streams(
     executable: str,
     source: Path,
     parts: list[Path],
-    pad_seconds: Fraction,
     sample_rate: int,
     form: AudioFormat,
     output: Path,
+    pad_seconds: Fraction = Fraction(0),
     find_silent: bool = True,
     quiet: bool = True,
     caller: Any = None,
 ) -> int:
     """
-    Prepends repeated encoded audio packets to stream-copied `parts` and writes `output`.
-    Returns the remaining sub-frame container delay in ms.
+    Assembles stream-copied `parts` into `output`, optionally prepending repeated encoded
+    audio packets for `pad_seconds > 0`. Returns any remaining sub-frame container delay in ms.
     """
     caller = caller or "FFMpeg"
     temp_dir = get_temp_workdir()
     is_ogg = form in (AudioFormat.OPUS, AudioFormat.VORBIS)
 
-    frame_samples = _probe_packet_samples(parts[0], sample_rate, caller) or _probe_packet_samples(source, sample_rate, caller)
-    if frame_samples <= 0:
-        raise error("Could not determine audio frame duration for prepending silence!", caller)
-
-    prepend_count, remaining_delay = calc_prepend_frames(pad_seconds, frame_samples, sample_rate)
-
+    prepend_count = 0
+    remaining_delay = 0
     pad_pkt: Path | None = None
-    if prepend_count > 0:
-        pad_pkt = _select_pad_packet(executable, source, form, temp_dir, find_silent, quiet, caller)
-        if is_ogg:
-            pad_samples = _probe_packet_samples(pad_pkt, sample_rate, caller)
-            if pad_samples > 0 and pad_samples != frame_samples:
-                frame_samples = pad_samples
-                prepend_count, remaining_delay = calc_prepend_frames(pad_seconds, frame_samples, sample_rate)
 
-    if prepend_count > 0:
-        debug(f"Prepending {prepend_count} frame(s) ({prepend_count * frame_samples} samples) to '{source.stem}'...", caller)
-    if remaining_delay != 0:
-        debug(f"Additional delay of {remaining_delay} ms will be applied to fix remaining sync", caller)
+    if pad_seconds > 0:
+        frame_samples = probe_stream_timing(parts[0], sample_rate, caller)[0] or probe_stream_timing(source, sample_rate, caller)[0]
+        if frame_samples <= 0:
+            raise error("Could not determine audio frame duration for prepending silence!", caller)
+
+        prepend_count, remaining_delay = calc_prepend_frames(pad_seconds, frame_samples, sample_rate)
+
+        if prepend_count > 0:
+            pad_pkt = _select_pad_packet(executable, source, form, temp_dir, find_silent, quiet, caller)
+            if is_ogg:
+                pad_samples = probe_stream_timing(pad_pkt, sample_rate, caller)[0]
+                if pad_samples > 0 and pad_samples != frame_samples:
+                    frame_samples = pad_samples
+                    prepend_count, remaining_delay = calc_prepend_frames(pad_seconds, frame_samples, sample_rate)
+
+        if prepend_count > 0:
+            debug(f"Prepending {prepend_count} frame(s) ({prepend_count * frame_samples} samples) to '{source.stem}'...", caller)
+
+    if len(parts) == 1 and prepend_count == 0:
+        shutil.move(str(parts[0]), str(output))
+        return remaining_delay
 
     if not is_ogg:
+        if len(parts) > 1 and prepend_count == 0:
+            info("Concatenating the tracks...", caller)
         with output.open("wb") as out_f:
             if pad_pkt is not None and prepend_count > 0:
                 pkt_bytes = pad_pkt.read_bytes()
@@ -374,31 +460,28 @@ def prepend_copy_streams(
             )
             assert pad_file is not None
             parts = [pad_file, *parts]
-        if len(parts) == 1:
-            shutil.copyfile(parts[0], output)
+        info("Concatenating the tracks...", caller)
+        if form == AudioFormat.VORBIS:
+            # Concat directly into Ogg creates a chained bitstream that mkvmerge truncates at the first EOS page.
+            tmp_mka = temp_dir / f"{source.stem}_concat.mka"
+            _concat_streams(executable, parts, tmp_mka, quiet, caller)
+            remux_args = [
+                executable,
+                "-y",
+                "-hide_banner",
+                "-i",
+                str(tmp_mka.resolve()),
+                "-map",
+                "0:a:0",
+                "-map_chapters",
+                "-1",
+                "-c:a",
+                "copy",
+                str(output.resolve()),
+            ]
+            if run_commandline(remux_args, quiet) != 0:
+                raise error("Failed to remux concatenated audio using FFMPEG!", caller)
         else:
-            info("Concatenating the tracks...", caller)
-            if form == AudioFormat.VORBIS:
-                # Concat directly into Ogg creates a chained bitstream that mkvmerge truncates at the first EOS page.
-                tmp_mka = temp_dir / f"{source.stem}_concat.mka"
-                concat_streams(executable, parts, tmp_mka, ["-c:a", "copy"], quiet, caller)
-                remux_args = [
-                    executable,
-                    "-y",
-                    "-hide_banner",
-                    "-i",
-                    str(tmp_mka.resolve()),
-                    "-map",
-                    "0:a:0",
-                    "-map_chapters",
-                    "-1",
-                    "-c:a",
-                    "copy",
-                    str(output.resolve()),
-                ]
-                if run_commandline(remux_args, quiet) != 0:
-                    raise error("Failed to remux concatenated audio using FFMPEG!", caller)
-            else:
-                concat_streams(executable, parts, output, ["-c:a", "copy"], quiet, caller)
+            _concat_streams(executable, parts, output, quiet, caller)
 
     return remaining_delay
