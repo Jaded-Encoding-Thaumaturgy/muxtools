@@ -29,9 +29,10 @@ def get_executable(type: str, can_error: Literal[False] = ..., *, package: str |
 def get_executable(type: str, can_error: bool = True, *, package: str | None = None) -> str | None:
     """Find an executable, optionally selecting its installed package provider.
 
-    ``package`` is a canonical name, without a version constraint. Configured
-    constraints still apply, and ``vof_exe_*`` overrides remain highest priority.
-    With ``can_error=False``, a missing executable returns ``None``.
+    ``package`` accepts a canonical package name with an optional version
+    constraint. An explicit constraint overrides configured constraints; a bare
+    package name still honors them. ``vof_exe_*`` overrides remain highest
+    priority. With ``can_error=False``, a missing executable returns ``None``.
     """
     from .binaries.runner import get_managed_executable
 

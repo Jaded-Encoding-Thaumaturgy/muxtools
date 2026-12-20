@@ -40,19 +40,19 @@ def proxy(*tokens: Annotated[str, Parameter(allow_leading_hyphen=True)]) -> None
     for option, value in options:
         if option in ("--help", "-h"):
             app.console.print(
-                "Usage: muxtools proxy [--package PACKAGE] EXECUTABLE [ARGS...]\n\n"
+                "Usage: muxtools proxy [--package SPEC] EXECUTABLE [ARGS...]\n\n"
                 "Run a binary using project/environment configuration, or the latest global install.\n"
-                "  -p, --package PACKAGE  Select an installed package provider.\n\n"
+                "  -p, --package SPEC  Select an installed package provider (with optional version constraint).\n\n"
                 "All arguments after EXECUTABLE are forwarded unchanged. No binaries are downloaded or resolved from PATH."
             )
             return
         if package is not None:
             raise ValueError("Provide --package only once")
         if not value:
-            raise ValueError("--package requires a package name")
+            raise ValueError("--package requires a package spec")
         package = value
     if not command:
-        raise ValueError("Provide an executable: muxtools proxy [--package PACKAGE] EXECUTABLE [ARGS...]")
+        raise ValueError("Provide an executable: muxtools proxy [--package SPEC] EXECUTABLE [ARGS...]")
     name, *arguments = command
     try:
         executable = _resolve_executable(name, package=package, default_global=True, strict=True)

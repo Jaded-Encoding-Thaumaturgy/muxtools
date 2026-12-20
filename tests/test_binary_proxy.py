@@ -62,6 +62,78 @@ def test_explicit_package_respects_configured_version(global_root: Path, tmp_pat
     assert manager.get_managed_executable("tool", config, package="codec") == str(selected / "tool")
 
 
+def test_explicit_package_constraint_overrides_configured_version(global_root: Path, tmp_path: Path) -> None:
+    v1 = _install(global_root, "codec", "1", 1, tool="tool")
+    v2 = _install(global_root, "codec", "2", 2, tool="tool")
+    v3 = _install(global_root, "codec", "3", 3, tool="tool")
+    config = init_config(tmp_path / "muxtools.toml", mode="global")
+    config = update_config(config.path, packages=["codec==2"])
+
+    assert manager.get_managed_executable("tool", config, package="codec==1") == str(v1 / "tool")
+    assert manager.get_managed_executable("tool", config, package="codec>=2") == str(v3 / "tool")
+    assert manager.get_managed_executable("tool", config, package="codec") == str(v2 / "tool")
+
+
+def test_package_context_constraint_overrides_config_and_nests(global_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    v1 = _install(global_root, "codec", "1", 1, tool="tool")
+    v2 = _install(global_root, "codec", "2", 2, tool="tool")
+    v3 = _install(global_root, "codec", "3", 3, tool="tool")
+    config = init_config(tmp_path / "muxtools.toml", mode="global")
+    config = update_config(config.path, packages=["codec==3"])
+    monkeypatch.setattr(runner, "discover_config", lambda: config)
+
+    with muxtools.use_binary_package("codec<=2"):
+        assert muxtools.get_executable("tool") == str(v2 / "tool")
+        with muxtools.use_binary_package("codec==1"):
+            assert muxtools.get_executable("tool") == str(v1 / "tool")
+            assert muxtools.get_executable("tool", package="codec") == str(v3 / "tool")
+        assert muxtools.get_executable("tool") == str(v2 / "tool")
+    assert muxtools.get_executable("tool") == str(v3 / "tool")
+
+
+def test_package_context_validates_version_constraint_on_enter(global_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(global_root, "codec", "3", 3, tool="tool")
+    catalog = {"packages": {"codec": {"provides": ["tool"], "versions": {"2": {"version_code": 2}, "3": {"version_code": 3}}}}}
+    monkeypatch.setattr(runner, "load_catalog", lambda offline=False: catalog)
+
+    with pytest.raises(FileNotFoundError, match="codec==2"):
+        with muxtools.use_binary_package("codec==2"):
+            pytest.fail("use_binary_package should fail on enter when constraint is unsatisfied")
+
+    with pytest.raises(ValueError, match="Unknown catalog version"):
+        with muxtools.use_binary_package("codec==999"):
+            pytest.fail("use_binary_package should fail on enter when version is unknown")
+
+
+def test_get_executable_can_error_false_with_version_constraint(global_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(global_root, "codec", "3", 3, tool="tool")
+    catalog = {"packages": {"codec": {"provides": ["tool"], "versions": {"2": {"version_code": 2}, "3": {"version_code": 3}}}}}
+    monkeypatch.setattr(runner, "load_catalog", lambda offline=False: catalog)
+
+    assert muxtools.get_executable("tool", can_error=False, package="codec==2") is None
+    with pytest.raises(ValueError, match="Unknown catalog version"):
+        muxtools.get_executable("tool", can_error=False, package="codec==999")
+
+
+def test_proxy_package_constraint_overrides_configured_version(global_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    v1 = _install(global_root, "codec", "1", 1, tool="tool")
+    _install(global_root, "codec", "2", 2, tool="tool")
+    config = init_config(tmp_path / "muxtools.toml", mode="global")
+    config = update_config(config.path, packages=["codec==2"])
+    monkeypatch.setattr(runner, "discover_config", lambda: config)
+    launched: list[list[str]] = []
+
+    def launch(args: list[str]) -> None:
+        launched.append(args)
+        raise SystemExit(0)
+
+    monkeypatch.setattr(cli.os, "execv", lambda executable, args: launch(args))
+    monkeypatch.setattr(cli.subprocess, "call", launch)
+    with pytest.raises(SystemExit):
+        cli.app(["proxy", "--package", "codec==1", "tool", "--version"], result_action="return_value")
+    assert launched == [[str(v1 / "tool"), "--version"]]
+
+
 def test_explicit_package_selects_undeclared_provider(global_root: Path, tmp_path: Path) -> None:
     selected = _install(global_root, "extra-tools", "9", 9, other="other")
     config = init_config(tmp_path / "muxtools.toml", mode="global")

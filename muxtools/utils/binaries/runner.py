@@ -18,7 +18,7 @@ from ...config import ProjectConfig, discover_config, resolve_binary_config
 
 __all__ = ["get_managed_executable", "use_binary_package"]
 
-_package_selections: ContextVar[dict[str, str]] = ContextVar("binary_package_selections", default={})
+_package_selections: ContextVar[dict[str, Spec]] = ContextVar("binary_package_selections", default={})
 
 # Each tier adds to the previous tier's feature requirements.
 TIER_FEATURES = {
@@ -125,11 +125,6 @@ def _cached_catalog() -> dict[str, Any] | None:
         return None
 
 
-def _validate_package(package: str) -> None:
-    if parse_spec(package).operator is not None:
-        raise ValueError("Package selection requires a canonical package name without a version constraint")
-
-
 def _provided(package: str, items: list[dict[str, Any]], catalog: dict[str, Any] | None) -> set[str]:
     names = set(catalog["packages"].get(package, {}).get("provides", [])) if catalog else set()
     names.update(name for item in items if item["name"] == package for name in item.get("binaries", {}))
@@ -154,18 +149,25 @@ def _package_executable(name: str, spec: Spec, root: Path, items: list[dict[str,
 def use_binary_package(package: str) -> Generator[None, None, None]:
     """Select an installed provider for its executables within this block.
 
-    Honors configured version constraints and leaves unrelated executable lookups
-    unchanged. Nested selections are restored on exit. Without configuration,
-    packages are read from global storage; system mode does not support selection.
+    Accepts a canonical package name with an optional version constraint.
+    An explicit constraint overrides configured constraints for that package;
+    a bare package name still honors configured constraints. Nested selections
+    are restored on exit. Without configuration, packages are read from global
+    storage; system mode does not support selection.
     """
-    _validate_package(package)
+    spec = parse_spec(package)
     config = resolve_binary_config(discover_config())
     root = scope_path(config)
+    catalog = _cached_catalog()
     items = _installed_metadata(root)
-    if not any(item["name"] == package for item in items):
-        raise FileNotFoundError(f"Package {package!r} is not installed; run 'muxtools binaries install {package}'")
-    names = _provided(package, items, _cached_catalog())
-    token = _package_selections.set(_package_selections.get() | dict.fromkeys(names, package))
+    install_arg = f'"{spec}"' if spec.operator else spec.name
+    if not any(item["name"] == spec.name for item in items):
+        raise FileNotFoundError(f"Package {spec.name!r} is not installed; run 'muxtools binaries install {install_arg}'")
+    package_data = catalog["packages"].get(spec.name, {}) if catalog else {}
+    if not matching_installed(spec, package_data, root, items):
+        raise FileNotFoundError(f"No installed version satisfies {str(spec)!r}; run 'muxtools binaries install {install_arg}'")
+    names = _provided(spec.name, items, catalog)
+    token = _package_selections.set(_package_selections.get() | dict.fromkeys(names, spec))
     try:
         yield
     finally:
@@ -175,7 +177,9 @@ def use_binary_package(package: str) -> Generator[None, None, None]:
 def get_managed_executable(name: str, config: ProjectConfig | None = None, *, package: str | None = None) -> str | None:
     """Resolve an executable, optionally selecting a canonical installed package.
 
-    Selection honors configured constraints and never falls back to another
+    ``package`` accepts a canonical package name with an optional version
+    constraint. An explicit constraint overrides configured constraints; a bare
+    package name still honors them. Selection never falls back to another
     provider. Custom ``vof_exe_*`` paths take precedence over package selection.
     Strict binary configuration disables PATH fallback for undeclared executables.
     """
@@ -204,10 +208,8 @@ def _resolve_executable(
     strict = strict or (effective_config.strict if effective_config else False)
     if strict and effective_config is not None and effective_config.mode == "system":
         raise ValueError('Strict binary resolution cannot use prefer = "system"; choose "local" or "global"')
-    selected = package if package is not None else _package_selections.get().get(name)
-    if selected is not None:
-        _validate_package(selected)
-    else:
+    selected = parse_spec(package) if package is not None else _package_selections.get().get(name)
+    if selected is None:
         if effective_config is None and not default_global:
             return _path_fallback(name, strict)
         if effective_config is not None and effective_config.mode == "system":
@@ -215,20 +217,21 @@ def _resolve_executable(
     root = scope_path(effective_config)
     catalog = _cached_catalog()
     installed_items = _installed_metadata(root)
-    spec = Spec(selected) if selected is not None else None
+    spec = selected
     if selected is None and effective_config is None:
         providers = {item["name"] for item in installed_items if name in item.get("binaries", {})}
         if not providers:
             raise FileNotFoundError(f"No globally installed binary {name!r}; run 'muxtools binaries install -g {name}'")
         spec = Spec(min(providers, key=lambda value: (len(value), value)))
-    for raw in effective_config.packages if effective_config else ():
-        declared = parse_spec(raw)
-        provider = resolve_installed_name(declared.name, installed_items, catalog)
-        if selected is not None:
-            if provider != selected:
+    if selected is None or selected.operator is None:
+        for raw in effective_config.packages if effective_config else ():
+            declared = parse_spec(raw)
+            provider = resolve_installed_name(declared.name, installed_items, catalog)
+            if selected is not None:
+                if provider != selected.name:
+                    continue
+            elif name not in _provided(provider, installed_items, catalog):
                 continue
-        elif name not in _provided(provider, installed_items, catalog):
-            continue
-        spec = Spec(provider, declared.operator, declared.version)
-        break
+            spec = Spec(provider, declared.operator, declared.version)
+            break
     return _package_executable(name, spec, root, installed_items, catalog) if spec is not None else _path_fallback(name, strict)
