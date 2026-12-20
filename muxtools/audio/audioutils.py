@@ -116,37 +116,97 @@ def get_preprocess_args(
     return args
 
 
+@overload
 def get_pcm(
     fileIn: AudioFile,
-    track_info: TrackInfo,
+    track_info: TrackInfo | None = None,
+    supports_pipe: Literal[True] = ...,
+    preprocess: Sequence[Preprocessor] | None = None,
+    valid_type: ValidInputType = ValidInputType.RF64,
+    caller: Any = None,
+    *,
+    pcm_codec: str | None = None,
+    output_format: str | None = None,
+    sample_rate: int | None = None,
+) -> subprocess.Popen[bytes]: ...
+
+
+@overload
+def get_pcm(
+    fileIn: AudioFile,
+    track_info: TrackInfo | None = None,
+    supports_pipe: Literal[False] = ...,
+    preprocess: Sequence[Preprocessor] | None = None,
+    valid_type: ValidInputType = ValidInputType.RF64,
+    caller: Any = None,
+    *,
+    pcm_codec: str | None = None,
+    output_format: str | None = None,
+    sample_rate: int | None = None,
+) -> AudioFile: ...
+
+
+@overload
+def get_pcm(
+    fileIn: AudioFile,
+    track_info: TrackInfo | None = None,
     supports_pipe: bool = True,
     preprocess: Sequence[Preprocessor] | None = None,
     valid_type: ValidInputType = ValidInputType.RF64,
     caller: Any = None,
-) -> AudioFile | subprocess.Popen:
+    *,
+    pcm_codec: str | None = None,
+    output_format: str | None = None,
+    sample_rate: int | None = None,
+) -> AudioFile | subprocess.Popen[bytes]: ...
+
+
+def get_pcm(
+    fileIn: AudioFile,
+    track_info: TrackInfo | None = None,
+    supports_pipe: bool = True,
+    preprocess: Sequence[Preprocessor] | None = None,
+    valid_type: ValidInputType = ValidInputType.RF64,
+    caller: Any = None,
+    *,
+    pcm_codec: str | None = None,
+    output_format: str | None = None,
+    sample_rate: int | None = None,
+) -> AudioFile | subprocess.Popen[bytes]:
     ffmpeg = get_executable("ffmpeg")
+    track_info = track_info or fileIn.get_trackinfo()
     preprocess = sanitize_pre(preprocess)
     args = [ffmpeg, "-y", "-i", str(fileIn.file), "-map", "0:a:0"]
     args.extend(get_preprocess_args(fileIn, preprocess, track_info, caller))
-    target_depth = track_info.bit_depth or 16
-    for pre in preprocess:
-        if isinstance(pre, Resample) and pre.can_run(track_info, preprocess) and pre.depth:
-            target_depth = pre.depth
-    args.extend(["-c:a", pcm_codec_for_depth(target_depth)])
-    if valid_type == ValidInputType.RF64:
-        args.extend(["-rf64", "auto"])
-        output = make_output(fileIn.file, "wav", "ffmpeg", temp=True)
+    if sample_rate:
+        args.extend(["-ar", str(sample_rate), "-resampler", "soxr", "-precision", "24"])
+    if pcm_codec:
+        args.extend(["-c:a", pcm_codec])
     else:
-        output = make_output(fileIn.file, "w64", "ffmpeg", temp=True)
+        target_depth = track_info.bit_depth or 16
+        for pre in preprocess:
+            if isinstance(pre, Resample) and pre.can_run(track_info, preprocess) and pre.depth:
+                target_depth = pre.depth
+        args.extend(["-c:a", pcm_codec_for_depth(target_depth)])
+    if output_format:
+        fmt = output_format
+    elif valid_type == ValidInputType.RF64:
+        args.extend(["-rf64", "auto"])
+        fmt = "wav"
+    else:
+        fmt = "w64"
 
     if supports_pipe:
-        debug("Piping audio to ensure valid input using ffmpeg...", caller)
+        if not output_format:
+            debug("Piping audio to ensure valid input using ffmpeg...", caller)
         args[1:1] = ["-hide_banner", "-nostats", "-loglevel", "error"]
-        args.extend(["-f", "wav" if valid_type == ValidInputType.RF64 else "w64", "-"])
-        p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False)
-        return p
+        args.extend(["-f", fmt, "-"])
+        return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False)
     else:
         debug("Preparing audio to ensure valid input using ffmpeg...", caller)
+        output = make_output(fileIn.file, fmt, "ffmpeg", temp=True)
+        if output_format:
+            args.extend(["-f", fmt])
         args.append(str(output))
         if not run_cmd_pb(args, pbc=ProgressBarConfig("Preparing...", duration_from_file(fileIn))):
             return AudioFile(output, fileIn.container_delay, fileIn.source)
